@@ -58,6 +58,8 @@ windows-sys = { version = "0.59", features = [
   # 查「谁占着端口」用 GetExtendedTcpTable：netstat 解析不可靠（这台机器上就不显示）
   "Win32_NetworkManagement_IpHelper",
   "Win32_Networking_WinSock",
+  # 原子替换缓存文件（MoveFileExW）
+  "Win32_Storage_FileSystem",
 ] }
 
 # 房间口令的随机性

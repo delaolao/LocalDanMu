@@ -78,6 +78,8 @@ pub struct Tunnel {
     attempts: AtomicU32,
     /// 运行期看门狗是否已在跑
     watching: AtomicBool,
+    /// 后台更新线程是否已启动（只有用户启用过远程模式才启动）
+    updater_started: AtomicBool,
     /// 讲师主动关闭时为 true，重连逻辑据此判断"不是意外掉线"
     stopped: AtomicBool,
     /// 最近一次成功启动的参数，重连时复用
@@ -99,6 +101,7 @@ impl Tunnel {
             retrying: AtomicBool::new(false),
             attempts: AtomicU32::new(0),
             watching: AtomicBool::new(false),
+            updater_started: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             last: Mutex::new(None),
             app,
@@ -209,6 +212,9 @@ impl Tunnel {
         if self.busy.swap(true, Ordering::SeqCst) {
             return; // 已经在启动/运行
         }
+        // 只有用户真正启用过远程模式，才开始访问 GitHub 检查 cloudflared 更新；
+        // 从未用过远程模式时，程序不访问任何第三方服务器。
+        self.ensure_updater();
         self.stopped.store(false, Ordering::SeqCst);
         if let Ok(mut g) = self.last.lock() {
             *g = Some(args.clone());
@@ -677,6 +683,13 @@ impl Tunnel {
         let g = self.inner.lock().unwrap();
         g.child.is_none() && (g.status == "idle" || g.status == "error")
     }
+
+    fn ensure_updater(self: &Arc<Self>) {
+        if self.updater_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        spawn_updater(Arc::clone(self));
+    }
 }
 
 /* ------------------------------------------------------------ Job Object */
@@ -845,24 +858,39 @@ pub fn spawn_updater(tunnel: Arc<Tunnel>) {
             {
                 last_check = Some(Instant::now());
                 if let Some(rel) = fetch_latest_release() {
-                    let cache = bin_dir().join("cloudflared.exe");
-                    let cache_is_latest = match rel.sha256.as_deref() {
-                        Some(sha) => cache.is_file() && sha256_file(&cache).as_deref() == Some(sha),
-                        None => false,
-                    };
-                    if cache_is_latest {
-                        crate::core::probe_log(&format!("updater: 缓存已是最新（{}）", rel.tag));
-                    } else if let (Some(target), Some(current)) =
-                        (parse_version(&rel.tag), baseline_calver())
-                    {
-                        if target > current {
+                    if rel.sha256.is_none() {
+                        crate::core::probe_log(&format!(
+                            "updater: 官方 {} 没有 SHA-256 digest，跳过该版本",
+                            rel.tag
+                        ));
+                    } else {
+                        let cache = bin_dir().join("cloudflared.exe");
+                        let cache_is_latest = match rel.sha256.as_deref() {
+                            Some(sha) => {
+                                cache.is_file() && sha256_file(&cache).as_deref() == Some(sha)
+                            }
+                            None => false,
+                        };
+                        if cache_is_latest {
                             crate::core::probe_log(&format!(
-                                "updater: 官方 {} 比内置 {:?} 新，等待空闲后更新",
-                                rel.tag, current
+                                "updater: 缓存已是最新（{}）",
+                                rel.tag
                             ));
-                            pending = Some(rel);
-                        } else if target == current {
-                            crate::core::probe_log(&format!("updater: 已是最新（{}）", rel.tag));
+                        } else if let (Some(target), Some(current)) =
+                            (parse_version(&rel.tag), baseline_calver())
+                        {
+                            if target > current {
+                                crate::core::probe_log(&format!(
+                                    "updater: 官方 {} 比内置 {:?} 新，等待空闲后更新",
+                                    rel.tag, current
+                                ));
+                                pending = Some(rel);
+                            } else if target == current {
+                                crate::core::probe_log(&format!(
+                                    "updater: 已是最新（{}）",
+                                    rel.tag
+                                ));
+                            }
                         }
                     }
                 }
@@ -1403,13 +1431,30 @@ fn download_one(
     Ok((len, part_path))
 }
 
-/// 把下载好的临时文件"安装"成正式文件。
+/// 把下载好的临时文件“安装”成正式文件。
 ///
-/// 为什么不能直接 rename：**Windows 上 rename 到已存在的目标会直接失败**，
-/// 杀毒软件短暂占用句柄时也会失败。实测发现过"下载完成了 52MB、却因为改名失败
-/// 而报错、下次又从头下"的残留（目录里躺着一个完整的 cloudflared.part），
-/// 所以这里先删目标，失败再退化成复制。
+/// 同卷时用 `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` 做原子替换：
+/// 不会出现“先删旧文件、还没改名”的空窗。跨卷或 API 失败时才退回删除 + 复制。
 fn install_binary(from: &Path, to: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+        let from_w: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+        let to_w: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+        let ok = unsafe {
+            MoveFileExW(
+                from_w.as_ptr(),
+                to_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+    }
     let _ = std::fs::remove_file(to);
     if std::fs::rename(from, to).is_ok() {
         return Ok(());
@@ -1423,7 +1468,10 @@ fn install_binary(from: &Path, to: &Path) -> Result<(), String> {
 /// 实测反馈：自动下载失败时，人的第一反应就是用浏览器手动下载到「下载」文件夹。
 /// 旧版本完全无视那个文件，非要自己再下一遍——于是用户只能手动改名、手动搬到
 /// `%LOCALAPPDATA%\localdanmu\` 才能用。这里主动找一下，找到就直接复制进缓存。
-fn find_nearby_cloudflared(expected: Option<&str>) -> Option<(PathBuf, Trust)> {
+fn find_nearby_cloudflared(
+    expected: Option<&str>,
+    baseline: Option<&str>,
+) -> Option<(PathBuf, Trust)> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Ok(profile) = std::env::var("USERPROFILE") {
         let p = PathBuf::from(profile);
@@ -1451,7 +1499,17 @@ fn find_nearby_cloudflared(expected: Option<&str>) -> Option<(PathBuf, Trust)> {
             if !name.starts_with("cloudflared") || !name.ends_with(".exe") {
                 continue;
             }
-            if let Ok(trust) = check_binary(&path, expected) {
+            let check = match check_binary(&path, expected) {
+                Ok(t) => Ok(t),
+                Err(first_err) => match baseline {
+                    Some(base) if Some(base) != expected => match check_binary(&path, Some(base)) {
+                        Ok(t) => Ok(t),
+                        Err(_) => Err(first_err),
+                    },
+                    _ => Err(first_err),
+                },
+            };
+            if let Ok(trust) = check {
                 crate::core::probe_log(&format!(
                     "find_nearby: 采用 {}（{:?}）",
                     path.display(),
@@ -1480,77 +1538,96 @@ fn ensure_binary(app: &AppHandle, t: &Tunnel) -> Result<PathBuf, String> {
     let path = dir.join("cloudflared.exe");
     let baseline_sha = baseline_sha256();
 
-    // 2) 缓存。**必须校验**：以前只看文件在不在，于是半截文件/被改写的内容会被
-    //    一直当成好 exe 用下去，重试多少次都失败，且错误信息毫无线索。
+    // 2) 缓存：只有能对上某个可信哈希（官方最新或内置基线）才直接用。
+    //    离线拿不到官方哈希时，不能把“只有 MZ 头”的缓存当成可信——
+    //    那会绕过随包发布、哈希固定的内置基线。
     crate::core::probe_log(&format!("ensure_binary: 缓存存在={}", path.is_file()));
+    let mut cache_unverified = false;
     if path.is_file() {
-        let cache_check = match check_binary(&path, expected_ref) {
-            Ok(t) => Ok(t),
-            Err(first_err) => match baseline_sha.as_deref() {
-                Some(base) if Some(base) != expected_ref => match check_binary(&path, Some(base)) {
-                    Ok(t) => Ok(t),
-                    Err(_) => Err(first_err),
-                },
-                _ => Err(first_err),
-            },
-        };
-        match cache_check {
-            Ok(trust) => {
-                crate::core::probe_log(&format!(
-                    "ensure_binary: 缓存有效（{trust:?}），直接用 {}",
-                    path.display()
-                ));
-                if trust == Trust::Unverified {
+        let mut trusted = false;
+        if let Some(want) = expected_ref {
+            if check_binary(&path, Some(want)).is_ok() {
+                trusted = true;
+            }
+        }
+        if !trusted {
+            if let Some(base) = baseline_sha.as_deref() {
+                if check_binary(&path, Some(base)).is_ok() {
+                    trusted = true;
+                }
+            }
+        }
+        if trusted {
+            crate::core::probe_log(&format!(
+                "ensure_binary: 缓存有效（哈希匹配），直接用 {}",
+                path.display()
+            ));
+            return Ok(path);
+        }
+        cache_unverified = validate_exe(&path).is_ok();
+        crate::core::probe_log(&format!(
+            "ensure_binary: 缓存未通过可信哈希校验，不优先使用（文件形状有效={cache_unverified}）"
+        ));
+    }
+
+    // 2.1) 随包内置的基线：用编译期元数据里的 SHA-256 校验，通过就直接用。
+    //      离线时这是唯一受信任、可用的来源。
+    if let Some(bin) = bundled_binary() {
+        if let Some(bs) = baseline_sha.as_deref() {
+            match check_binary(&bin, Some(bs)) {
+                Ok(Trust::Verified) => {
+                    crate::core::probe_log(&format!(
+                        "ensure_binary: 使用内置 cloudflared {}（Verified）",
+                        bin.display()
+                    ));
                     t.set(
                         app,
                         "starting",
                         None,
-                        "已缓存的 cloudflared 无法与官方哈希比对（离线），继续使用",
+                        "正在使用内置的 cloudflared 建立隧道…",
                     );
+                    return Ok(bin);
                 }
-                return Ok(path);
+                Ok(Trust::Unverified) => {}
+                Err(e) => {
+                    crate::core::probe_log(&format!(
+                        "ensure_binary: 内置 cloudflared 校验失败（{e}）：{}",
+                        bin.display()
+                    ));
+                }
             }
-            Err(e) => {
-                let bad = dir.join("cloudflared.exe.bad");
-                let _ = std::fs::remove_file(&bad);
-                let _ = std::fs::rename(&path, &bad);
-                t.set(
-                    app,
-                    "downloading",
-                    None,
-                    &format!("已缓存的 cloudflared 不可用（{e}），将重新下载…"),
-                );
-            }
+        } else {
+            crate::core::probe_log(
+                "ensure_binary: 基线元数据缺少 SHA-256，内置 cloudflared 不可信",
+            );
         }
     }
 
-    // 2.1) 随包内置的基线：缓存不可用（或不是最新）时退回它，不再依赖首次下载。
-    if let Some(bin) = bundled_binary() {
-        let check = match baseline_sha.as_deref() {
-            Some(bs) => check_binary(&bin, Some(bs)),
-            None => validate_exe(&bin).map(|_| Trust::Unverified),
-        };
-        match check {
-            Ok(trust) => {
-                crate::core::probe_log(&format!(
-                    "ensure_binary: 使用内置 cloudflared {}（{trust:?}）",
-                    bin.display()
-                ));
-                t.set(
-                    app,
-                    "starting",
-                    None,
-                    "正在使用内置的 cloudflared 建立隧道…",
-                );
-                return Ok(bin);
-            }
-            Err(e) => {
-                crate::core::probe_log(&format!(
-                    "ensure_binary: 内置 cloudflared 校验失败（{e}）：{}",
-                    bin.display()
-                ));
-            }
-        }
+    // 2.2) 离线且没有可用的内置基线时，才显式降级使用“形状有效”的缓存。
+    if cache_unverified && expected_ref.is_none() {
+        crate::core::probe_log(
+            "ensure_binary: 离线且无可用内置基线，降级使用未经哈希校验的本地缓存",
+        );
+        t.set(
+            app,
+            "starting",
+            None,
+            "无法校验 cloudflared 哈希（离线且无内置基线），暂用本地缓存",
+        );
+        return Ok(path);
+    }
+
+    // 走到这里说明缓存不可信（哈希不符或文件损坏），移走留证后重新获取。
+    if path.is_file() {
+        let bad = dir.join("cloudflared.exe.bad");
+        let _ = std::fs::remove_file(&bad);
+        let _ = std::fs::rename(&path, &bad);
+        t.set(
+            app,
+            "downloading",
+            None,
+            "本地缓存的 cloudflared 未通过校验，准备重新获取…",
+        );
     }
 
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建目录失败：{e}"))?;
@@ -1576,7 +1653,7 @@ fn ensure_binary(app: &AppHandle, t: &Tunnel) -> Result<PathBuf, String> {
 
     // 2.5) 用户可能已经用浏览器手动下载好了（下载/桌面/exe 同级目录），先找一下。
     //      注意用 copy 而不是 move：不能把人家的原文件搬走。
-    if let Some((found, _trust)) = find_nearby_cloudflared(expected_ref) {
+    if let Some((found, _trust)) = find_nearby_cloudflared(expected_ref, baseline_sha.as_deref()) {
         crate::core::probe_log(&format!("ensure_binary: 发现现成文件 {}", found.display()));
         t.set(
             app,
@@ -1587,7 +1664,13 @@ fn ensure_binary(app: &AppHandle, t: &Tunnel) -> Result<PathBuf, String> {
                 found.display()
             ),
         );
-        if std::fs::copy(&found, &path).is_ok() && check_binary(&path, expected_ref).is_ok() {
+        let copied_ok = std::fs::copy(&found, &path).is_ok()
+            && (check_binary(&path, expected_ref).is_ok()
+                || baseline_sha
+                    .as_deref()
+                    .map(|b| check_binary(&path, Some(b)).is_ok())
+                    .unwrap_or(false));
+        if copied_ok {
             t.set(
                 app,
                 "starting",

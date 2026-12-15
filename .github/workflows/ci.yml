@@ -1,4 +1,4 @@
-﻿name: CI
+name: CI
 
 on:
   push:
@@ -39,3 +39,35 @@ jobs:
       - name: TENANT 开通脚本自测（mock API，不联网）
         working-directory: .
         run: node tools/tenant/selftest.js
+
+  package-smoke:
+    name: package smoke (NSIS + green zip)
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Node.js (for pinned Tauri CLI)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Fetch pinned cloudflared baseline
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\fetch-cloudflared.ps1
+
+      - name: Build installer + green zip
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-win.ps1
+
+      - name: Verify packaged artifacts
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify-packaged.ps1

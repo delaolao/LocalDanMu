@@ -361,6 +361,9 @@ Tauri 版里**只保留轮询这条**，它从"兜底"变成了"主路径"：
 - 安装包/绿色版带一份 `cloudflared.exe`（与 exe 同目录）；仓库只提交
   `resources/cloudflared-baseline.json`（版本 + 官方 SHA-256），二进制由
   `scripts/fetch-cloudflared.ps1` 在打包前下载校验，不进 git
+- 默认构建**锁定在提交的基线 JSON**：`fetch-cloudflared.ps1` 只复用/下载 JSON 里
+  那个版本（离线且文件已就绪时不联网、不改源码树）；只有显式 `-UpdateBaseline`
+  才查询 GitHub latest 并同步刷新二进制、JSON 与许可证
 - 获取顺序（`tunnel.rs::ensure_binary`）：
 
 ```
@@ -370,7 +373,7 @@ Tauri 版里**只保留轮询这条**，它从"兜底"变成了"主路径"：
 ④ 依次尝试 4 个下载源：ghfast.top → gh-proxy.com → moeyy → GitHub 直连
 ```
 
-空闲自动更新（`tunnel.rs::spawn_updater`）：启动 45 秒后开始，每 6 小时查一次 GitHub
+空闲自动更新（`tunnel.rs::spawn_updater`）：**用户首次启用远程模式后才启动**（未用远程模式不访问 GitHub），启动 45 秒后开始，每 6 小时查一次 GitHub
 latest（API 直连）；发现比内置基线新且缓存哈希不等于最新 `digest` 时，只有
 `can_update()`（没有子进程、不在启动/重连，状态 idle/error）才下载。
 下载后必须通过官方 SHA-256 + `--version` 冒烟检查，再原子替换缓存；任何一步失败都保留旧文件。

@@ -1,11 +1,12 @@
-﻿# 培训弹幕 v0.8.0（本地版 · Tauri）
+# 培训弹幕 v0.8.0（本地版 · Tauri）
 
 线下培训用的弹幕系统：讲师在自己电脑上开一个窗口，观众扫码进入网页发文字/图片，内容实时飘在 PPT 上方；需要看整体意见分布时，一键切到「词云」大屏。
 
 - **不遮挡**：弹幕层透明、置顶、鼠标点击穿透，讲师照常操作 PPT。
 - **不安装**：观众零安装、零注册，手机扫码即用（纯 H5）。
-- **私密**：所有消息只在讲师电脑内存里，默认不落盘；默认不经过任何第三方服务器。
-  需要时开启「远程模式」，内容端到端加密，中继只看得到"有人在发消息"，看不到内容。
+- **私密**：所有消息只在讲师电脑内存里，默认不落盘；**未使用远程模式时不访问任何第三方服务器**。
+  开启「远程模式」后会连接 Cloudflare 隧道（内容端到端加密，中继只看得到"有人在发消息"，看不到内容），
+  首次启用后程序还会在空闲时访问 GitHub 检查 cloudflared 更新（随包基线可离线使用）。
 - **不怕网络差**：场地 WiFi 靠不住时，开启远程模式，学员用手机流量也能进（见下文「现场排障 · 9」）。
 - **两种看法**：滚动弹幕看单条，词云看比例；错过的可以回看、可以重播。
 - **有护栏**：手机号/广告/脏话默认拦截，可自定义词表或导入。
@@ -74,12 +75,14 @@ cd src-tauri; cargo run
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-win.ps1
 ```
 
-> 打包脚本会先运行 `scripts\fetch-cloudflared.ps1`，把官方最新
-> `cloudflared-windows-amd64.exe` 下载并校验到 `src-tauri\resources\cloudflared.exe`
-> （约 53MB，不入库；安装包/绿色包会带上它）。单独用 CLI 打安装包时，先跑一次
-> `scripts\fetch-cloudflared.ps1`，再执行
-> `npx @tauri-apps/cli@2 build --bundles nsis --config src-tauri/tauri.bundle.conf.json`
+> 打包脚本会先运行 `scripts\fetch-cloudflared.ps1`：默认**严格按已提交的
+> `src-tauri\resources\cloudflared-baseline.json` 版本与 SHA-256** 复用或下载
+> `src-tauri\resources\cloudflared.exe`（约 53MB，不入库；离线且文件已就绪时不联网、不改源码树）。
+> 只有明确升级基线时才运行 `scripts\fetch-cloudflared.ps1 -UpdateBaseline`（查询 GitHub latest，
+> 同时刷新二进制、JSON 与许可证）。单独用 CLI 打安装包时，先跑一次 fetch，再执行
+> `npx @tauri-apps/cli@2.13.1 build --bundles nsis --config src-tauri/tauri.bundle.conf.json`
 > （`tauri.bundle.conf.json` 只在打包时把内置文件挂进资源；`cargo build/check/test` 不需要那个二进制）。
+> 构建后可用 `scripts\verify-packaged.ps1` 校验安装包和绿色包里的 cloudflared 与基线哈希一致。
 
 > **前端零构建**：没有 npm、没有 bundler。`src/renderer` 与 `src/web` 都是原样
 > HTML/CSS/JS，编译时直接内嵌进 exe。改完 CSS 重新 `cargo run` 就行。
@@ -181,7 +184,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-win.ps1
 **操作**：控制面板 → 「远程模式」→ **开启** → 等状态变成「隧道已就绪」→ 学员扫**下面那个二维码**。
 
 > 安装包/绿色版已内置 cloudflared（`cloudflared.exe` 与程序同目录），首次使用**不再下载**。
-> 程序会在空闲时后台检查官方新版本，校验 SHA-256 后更新到本地缓存；**隧道运行期间绝不替换**。
+> **首次启用远程模式后**，程序才会在空闲时后台检查官方新版本（访问 GitHub），校验 SHA-256 后更新到本地缓存；
+> **隧道运行期间绝不替换**。从未使用远程模式时不会发起这类联网。
 >
 > **优先用固定域名隧道**：未配置固定隧道时，按钮会显示「应急开启」，点击前会再次确认；
 > 临时隧道（`*.trycloudflare.com`）地址每次都会变、国内网络下不稳定，只建议应急使用。

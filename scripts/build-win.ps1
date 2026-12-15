@@ -34,6 +34,19 @@ try {
     & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'scripts\fetch-cloudflared.ps1')
     if ($LASTEXITCODE -ne 0) { throw 'fetch-cloudflared.ps1 failed' }
 
+    $baselinePath = Join-Path $root 'src-tauri\resources\cloudflared-baseline.json'
+    $cfExe = Join-Path $root 'src-tauri\resources\cloudflared.exe'
+    $cfLic = Join-Path $root 'src-tauri\resources\cloudflared-LICENSE.txt'
+    if (-not (Test-Path $baselinePath)) { throw 'missing cloudflared-baseline.json' }
+    $baseline = Get-Content $baselinePath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if (-not (Test-Path $cfExe)) { throw 'missing bundled cloudflared.exe (run scripts\fetch-cloudflared.ps1)' }
+    $cfHash = (Get-FileHash $cfExe -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($cfHash -ne $baseline.sha256) {
+        throw "cloudflared.exe sha256 $cfHash does not match baseline $($baseline.version) ($($baseline.sha256))"
+    }
+    if (-not (Test-Path $cfLic)) { throw 'missing cloudflared-LICENSE.txt' }
+    Write-Host "cloudflared baseline: $($baseline.version) ($cfHash)"
+
     $manifest = Join-Path $root 'src-tauri\Cargo.toml'
     $version = (Select-String -Path $manifest -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
     if (-not $version) { throw "cannot read version from $manifest" }
@@ -64,8 +77,8 @@ try {
                 & cargo tauri build --bundles nsis --config tauri.bundle.conf.json
                 $tauriExit = $LASTEXITCODE
             } else {
-                Write-Host 'cargo tauri not installed; falling back to npx @tauri-apps/cli@2'
-                & npx --yes @tauri-apps/cli@2 build --bundles nsis --config tauri.bundle.conf.json
+                Write-Host 'cargo tauri not installed; falling back to npx @tauri-apps/cli@2.13.1'
+                & npx --yes @tauri-apps/cli@2.13.1 build --bundles nsis --config tauri.bundle.conf.json
                 $tauriExit = $LASTEXITCODE
             }
             if ($tauriExit -ne 0) { throw "tauri build failed ($tauriExit)" }
@@ -87,14 +100,8 @@ try {
     Copy-Item $exe (Join-Path $greenDir 'LocalDanMu.exe')
     # Bundled cloudflared baseline: the app prefers the cache when it is valid
     # and otherwise falls back to this copy next to the exe.
-    $cfExe = Join-Path $root 'src-tauri\resources\cloudflared.exe'
-    if (Test-Path $cfExe) {
-        Copy-Item $cfExe (Join-Path $greenDir 'cloudflared.exe')
-    }
-    $cfLic = Join-Path $root 'src-tauri\resources\cloudflared-LICENSE.txt'
-    if (Test-Path $cfLic) {
-        Copy-Item $cfLic (Join-Path $greenDir 'cloudflared-LICENSE.txt')
-    }
+    Copy-Item $cfExe (Join-Path $greenDir 'cloudflared.exe')
+    Copy-Item $cfLic (Join-Path $greenDir 'cloudflared-LICENSE.txt')
     # Marker: makes the app keep settings.json next to the exe instead of AppData.
     Set-Content -Path (Join-Path $greenDir 'portable.txt') -Value 'portable' -Encoding ASCII
     if (Test-Path (Join-Path $root 'README.md')) {
@@ -109,6 +116,7 @@ try {
 
     # ---- report ---------------------------------------------------------
     $setup = Join-Path $root "src-tauri\target\release\bundle\nsis\LocalDanMu_${version}_x64-setup.exe"
+    if (-not $SkipBundle -and -not (Test-Path $setup)) { throw "missing installer $setup" }
     Write-Host ''
     Write-Host '========================= artifacts ========================='
     $exeMb = [math]::Round((Get-Item $exe).Length / 1MB, 2)
