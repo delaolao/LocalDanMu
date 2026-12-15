@@ -1,4 +1,4 @@
-# Build Windows artifacts: NSIS installer + single-exe green build.
+﻿# Build Windows artifacts: NSIS installer + single-exe green build.
 #
 # Usage:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-win.ps1
@@ -30,6 +30,10 @@ Push-Location $root
 try {
     $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
 
+    # Bundled cloudflared baseline (kept out of git; fetched/verified here).
+    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'scripts\fetch-cloudflared.ps1')
+    if ($LASTEXITCODE -ne 0) { throw 'fetch-cloudflared.ps1 failed' }
+
     $manifest = Join-Path $root 'src-tauri\Cargo.toml'
     $version = (Select-String -Path $manifest -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
     if (-not $version) { throw "cannot read version from $manifest" }
@@ -51,7 +55,7 @@ try {
             & cargo build --release
             if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
         } else {
-            & cargo tauri build --bundles nsis
+            & cargo tauri build --bundles nsis --config tauri.bundle.conf.json
             if ($LASTEXITCODE -ne 0) { throw "cargo tauri build failed ($LASTEXITCODE)" }
         }
     } finally {
@@ -69,6 +73,16 @@ try {
     if (Test-Path $greenDir) { Remove-Item $greenDir -Recurse -Force }
     New-Item -ItemType Directory -Force -Path $greenDir | Out-Null
     Copy-Item $exe (Join-Path $greenDir 'LocalDanMu.exe')
+    # Bundled cloudflared baseline: the app prefers the cache when it is valid
+    # and otherwise falls back to this copy next to the exe.
+    $cfExe = Join-Path $root 'src-tauri\resources\cloudflared.exe'
+    if (Test-Path $cfExe) {
+        Copy-Item $cfExe (Join-Path $greenDir 'cloudflared.exe')
+    }
+    $cfLic = Join-Path $root 'src-tauri\resources\cloudflared-LICENSE.txt'
+    if (Test-Path $cfLic) {
+        Copy-Item $cfLic (Join-Path $greenDir 'cloudflared-LICENSE.txt')
+    }
     # Marker: makes the app keep settings.json next to the exe instead of AppData.
     Set-Content -Path (Join-Path $greenDir 'portable.txt') -Value 'portable' -Encoding ASCII
     if (Test-Path (Join-Path $root 'README.md')) {

@@ -1,4 +1,4 @@
-# 培训弹幕 v0.7.0（本地版 · Tauri）
+﻿# 培训弹幕 v0.8.0（本地版 · Tauri）
 
 线下培训用的弹幕系统：讲师在自己电脑上开一个窗口，观众扫码进入网页发文字/图片，内容实时飘在 PPT 上方；需要看整体意见分布时，一键切到「词云」大屏。
 
@@ -31,10 +31,10 @@
 
 ### 1. 讲师直接用（推荐）
 
-**绿色版**：把 `LocalDanMu-0.7.0-green.zip` 解压到任意文件夹，双击 `LocalDanMu.exe`。
+**绿色版**：把 `LocalDanMu-0.8.0-green.zip` 解压到任意文件夹，双击 `LocalDanMu.exe`。
 不写注册表、不装服务、不需要管理员权限；设置存在 exe 旁边，换电脑把整个文件夹拷走即可。
 
-**安装版**：双击 `LocalDanMu-Setup-0.7.0.exe`，装到当前用户目录，开始菜单有快捷方式。
+**安装版**：双击 `LocalDanMu-Setup-0.8.0.exe`，装到当前用户目录，开始菜单有快捷方式。
 
 > 两种形态功能完全一样，只是配置存放位置不同（见下）。
 > 未做代码签名，首次运行 Windows SmartScreen 可能提示"未知发布者"，点「更多信息 → 仍要运行」。
@@ -73,6 +73,13 @@ cd src-tauri; cargo run
 # 5) 打包（产物在 dist\）
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-win.ps1
 ```
+
+> 打包脚本会先运行 `scripts\fetch-cloudflared.ps1`，把官方最新
+> `cloudflared-windows-amd64.exe` 下载并校验到 `src-tauri\resources\cloudflared.exe`
+> （约 53MB，不入库；安装包/绿色包会带上它）。单独用 CLI 打安装包时，先跑一次
+> `scripts\fetch-cloudflared.ps1`，再执行
+> `npx @tauri-apps/cli@2 build --bundles nsis --config src-tauri/tauri.bundle.conf.json`
+> （`tauri.bundle.conf.json` 只在打包时把内置文件挂进资源；`cargo build/check/test` 不需要那个二进制）。
 
 > **前端零构建**：没有 npm、没有 bundler。`src/renderer` 与 `src/web` 都是原样
 > HTML/CSS/JS，编译时直接内嵌进 exe。改完 CSS 重新 `cargo run` 就行。
@@ -171,8 +178,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-win.ps1
 
 如果 WiFi 挤爆、被隔离、或者压根连不上，不必换场地——开远程模式，让学员用手机流量进来。
 
-**操作**：控制面板 → 「远程模式」→ **开启** → 第一次会下载 cloudflared（约 53MB，仅一次）→
-等状态变成「隧道已就绪」→ 学员扫**下面那个二维码**。
+**操作**：控制面板 → 「远程模式」→ **开启** → 等状态变成「隧道已就绪」→ 学员扫**下面那个二维码**。
+
+> 安装包/绿色版已内置 cloudflared（`cloudflared.exe` 与程序同目录），首次使用**不再下载**。
+> 程序会在空闲时后台检查官方新版本，校验 SHA-256 后更新到本地缓存；**隧道运行期间绝不替换**。
 
 投屏引导页会自动变成**两个二维码并排**：左边局域网、右边手机流量。
 

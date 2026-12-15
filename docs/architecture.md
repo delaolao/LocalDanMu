@@ -35,7 +35,7 @@
 | 绿色版 | 整个文件夹（~250MB 解压） | **一个 zip 2.28 MB**（exe + 一个标记文件） | |
 | 运行时依赖 | 自带 Chromium + Node；`koffi` 原生模块需 `asarUnpack` | 系统 WebView2；无 npm 依赖、无原生模块 | |
 | 冷启动 | 1~2s | 明显更快（无 Node 引导） | 待真机细测 |
-| 远程模式（v0.3+） | 无 | 隧道客户端 cloudflared **不进安装包**，首次使用按需下载到 `%LOCALAPPDATA%\localdanmu\` | 见 §5.7 |
+| 远程模式（v0.3+） | 无 | 隧道客户端 cloudflared **随安装包内置**（基线），空闲时后台更新到 `%LOCALAPPDATA%\localdanmu\`；缺失时才下载 | 见 §5.7 |
 
 代价只有一个：**依赖系统 WebView2 运行时**。Windows 11 自带；Win10 装过 Edge 基本都有。
 这是把 110MB 换成 5MB 必须付的账。
@@ -351,23 +351,33 @@ Tauri 版里**只保留轮询这条**，它从"兜底"变成了"主路径"：
 ### 5.7 远程模式：隧道 + 端到端加密 + cloudflared 获取
 
 场地 WiFi 不可靠时，用一条 Cloudflare 隧道把本机会话服务暴露到公网，让学员用手机流量进来。
-设计上有三个必须守住的点：**不扩大体积、不暴露明文、不留下孤儿进程**。
+必须守住的点：**不暴露明文、不留下孤儿进程、老师无需理解 cloudflared 也能用远程模式**。
 
-#### 5.7.1 为什么不内置 cloudflared
+#### 5.7.1 内置基线与空闲自动更新
 
-cloudflared 单个 exe 约 **53MB**，内置会让 5.5MB 的安装包直接膨胀十倍，违背换栈的初衷。
-所以按需获取：`%LOCALAPPDATA%\localdanmu\cloudflared.exe`，一次下载长期缓存。
+早期为了保住安装包体积选择了“首次按需下载”，但现场反馈：基层老师不理解 cloudflared，
+首次下载失败率也高；而远程模式在真实培训中约占 20% 的学员。现在改为**随包内置基线**：
 
-获取顺序（`tunnel.rs::ensure_binary`）：
+- 安装包/绿色版带一份 `cloudflared.exe`（与 exe 同目录）；仓库只提交
+  `resources/cloudflared-baseline.json`（版本 + 官方 SHA-256），二进制由
+  `scripts/fetch-cloudflared.ps1` 在打包前下载校验，不进 git
+- 获取顺序（`tunnel.rs::ensure_binary`）：
 
 ```
 ① 设置里的 cloudflaredPath（用户手动指定的）
-② 「下载 / 桌面 / exe 同级目录」里现成的 cloudflared*.exe（校验通过就复制进来，不搬走原文件）
-③ 缓存文件（必须校验通过）
-④ 依次尝试 4 个下载源：ghfast.top → gh-proxy.com → moeyy → GitHub 直连
+② `%LOCALAPPDATA%\localdanmu\cloudflared.exe` 缓存（与官方哈希或内置基线一致才用）
+③ 随包内置的 cloudflared.exe（与 baseline json 的 SHA-256 一致才用）
+④ 「下载 / 桌面 / exe 同级目录」里现成的 cloudflared*.exe（校验通过就复制进来，不搬走原文件）
+⑤ 依次尝试 4 个下载源：ghfast.top → gh-proxy.com → moeyy → GitHub 直连
 ```
 
-第 ② 步是针对真实反馈加的：**自动下载失败时，人的第一反应就是用浏览器手动下载到「下载」文件夹**。
+空闲自动更新（`tunnel.rs::spawn_updater`）：启动 45 秒后开始，每 6 小时查一次 GitHub
+latest（API 直连）；发现比内置基线新且缓存哈希不等于最新 `digest` 时，只有
+`can_update()`（没有子进程、不在启动/重连，状态 idle/error）才下载。
+下载后必须通过官方 SHA-256 + `--version` 冒烟检查，再原子替换缓存；任何一步失败都保留旧文件。
+**隧道运行期间绝不替换**：quick tunnel 一重启就换地址，会毁掉现场所有远程学员的二维码。
+
+第 ④ 步是针对真实反馈加的：**自动下载失败时，人的第一反应就是用浏览器手动下载到「下载」文件夹**。
 旧逻辑完全无视那个文件，非要自己再下一遍，于是用户只能手动改名、手动搬到缓存目录。现在不需要了。
 
 #### 5.7.2 下载器必须做到的四件事

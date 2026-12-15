@@ -27,3 +27,7 @@ tools/tenant/tenants.json
 
 # TENANT：recover.js 生成的备份
 tools/tenant/tenants.json.bak-*
+
+# cloudflared 基线二进制：构建时由 scripts/fetch-cloudflared.ps1 获取
+src-tauri/resources/cloudflared.exe
+

@@ -1,12 +1,13 @@
-﻿//! 远程模式：用 Cloudflare Tunnel 把本机的会话服务暴露到公网，
+//! 远程模式：用 Cloudflare Tunnel 把本机的会话服务暴露到公网，
 //! 让学员在场地 WiFi 不可用时，用手机流量也能进入。
 //!
 //! 两种形态：临时隧道（Quick Tunnel，地址随机）与固定隧道（Named Tunnel，令牌 + 自有域名）。
 //! 内容端到端加密（强制），密钥只存在于 URL fragment 里，中继看不到正文。
 //!
 //! 设计取舍：
-//! - 不内置 cloudflared（40MB，会毁掉整个应用 5MB 的体积优势），首次使用时下载到
-//!   `%LOCALAPPDATA%\localdanmu\cloudflared.exe` 并缓存
+//! - 安装包/绿色版内置一份 cloudflared 基线（`cloudflared.exe` 与 exe 同目录）；
+//!   首次使用不再需要下载。空闲时后台检查官方新版本，校验 SHA-256 后更新到
+//!   `%LOCALAPPDATA%\localdanmu\cloudflared.exe`，隧道运行期间绝不替换
 //! - 先试 Quick Tunnel（随机域名、免账号），也支持 Named Tunnel（固定域名 + 令牌）
 //! - **端到端加密**：房间密钥放在 URL 的 `#k=` 片段里，永远不会发到 Cloudflare（见 crypto.rs）
 //!
@@ -662,6 +663,18 @@ impl Tunnel {
         }
         crate::crypto::set_key(&self.key, None);
     }
+
+    /// 是否处于可以安全替换 cloudflared 的空闲状态。
+    ///
+    /// 隧道运行中替换会让临时隧道换地址（所有远程学员的二维码失效），所以自动更新只在
+    /// 没有子进程、也没有在启动/重连时动手。
+    fn can_update(&self) -> bool {
+        if self.busy.load(Ordering::SeqCst) || self.retrying.load(Ordering::SeqCst) {
+            return false;
+        }
+        let g = self.inner.lock().unwrap();
+        g.child.is_none() && (g.status == "idle" || g.status == "error")
+    }
 }
 
 /* ------------------------------------------------------------ Job Object */
@@ -722,6 +735,204 @@ fn bin_dir() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|_| std::env::temp_dir());
     base.join("localdanmu")
+}
+
+/// 内置基线元数据（由 `scripts/fetch-cloudflared.ps1` 生成并提交）。
+fn baseline_meta() -> Option<Value> {
+    let raw = include_str!("../resources/cloudflared-baseline.json");
+    serde_json::from_str(raw).ok()
+}
+
+fn baseline_sha256() -> Option<String> {
+    baseline_meta()?
+        .get("sha256")?
+        .as_str()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s.len() == 64)
+}
+
+fn baseline_version() -> Option<String> {
+    baseline_meta()?
+        .get("version")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// 安装包/绿色版随包带的 cloudflared（与 exe 同目录）。
+fn bundled_binary() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    [
+        dir.join("cloudflared.exe"),
+        dir.join("resources").join("cloudflared.exe"),
+    ]
+    .into_iter()
+    .find(|cand| cand.is_file())
+}
+
+/// 解析 `cloudflared` 的 CalVer 版本号：`2026.12.0` → (2026, 12, 0)。
+fn parse_version(v: &str) -> Option<(u32, u32, u32)> {
+    let core = v.trim().trim_start_matches('v').split_whitespace().next()?;
+    let mut parts = core.split('.');
+    let y: u32 = parts.next()?.parse().ok()?;
+    let m: u32 = parts.next()?.parse().ok()?;
+    let p: u32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((y, m, p))
+}
+
+/// 读 `cloudflared --version` 的第一行，取出版本号（超时 5 秒，失败返回 None）。
+fn binary_version(path: &Path) -> Option<String> {
+    let mut child = Command::new(path)
+        .arg("--version")
+        .creation_flags(0x0800_0000)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => return None,
+        }
+    }
+    let mut out = String::new();
+    if let Some(mut s) = child.stdout.take() {
+        let _ = std::io::Read::read_to_string(&mut s, &mut out);
+    }
+    let line = out.lines().next().unwrap_or("").trim();
+    let mut toks = line.split_whitespace();
+    while let Some(tok) = toks.next() {
+        if tok == "version" {
+            return toks.next().map(str::to_string);
+        }
+    }
+    None
+}
+
+/// 内置基线的版本号（不执行本地缓存：缓存只有通过校验后才会被运行）。
+fn baseline_calver() -> Option<(u32, u32, u32)> {
+    baseline_version().and_then(|v| parse_version(&v))
+}
+
+/// 后台自动更新：启动 45 秒后开始，每 10 分钟看一次是否有待办（每 6 小时查一次官方
+/// release）。隧道运行时绝不替换；等它空闲下来再装进缓存。
+pub fn spawn_updater(tunnel: Arc<Tunnel>) {
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(45));
+        const CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
+        const TICK: Duration = Duration::from_secs(10 * 60);
+        let mut last_check: Option<Instant> = None;
+        let mut pending: Option<ReleaseInfo> = None;
+        loop {
+            if pending.is_none()
+                && last_check
+                    .map(|t: Instant| t.elapsed() >= CHECK_EVERY)
+                    .unwrap_or(true)
+            {
+                last_check = Some(Instant::now());
+                if let Some(rel) = fetch_latest_release() {
+                    let cache = bin_dir().join("cloudflared.exe");
+                    let cache_is_latest = match rel.sha256.as_deref() {
+                        Some(sha) => cache.is_file() && sha256_file(&cache).as_deref() == Some(sha),
+                        None => false,
+                    };
+                    if cache_is_latest {
+                        crate::core::probe_log(&format!("updater: 缓存已是最新（{}）", rel.tag));
+                    } else if let (Some(target), Some(current)) =
+                        (parse_version(&rel.tag), baseline_calver())
+                    {
+                        if target > current {
+                            crate::core::probe_log(&format!(
+                                "updater: 官方 {} 比内置 {:?} 新，等待空闲后更新",
+                                rel.tag, current
+                            ));
+                            pending = Some(rel);
+                        } else if target == current {
+                            crate::core::probe_log(&format!("updater: 已是最新（{}）", rel.tag));
+                        }
+                    }
+                }
+            }
+            if let Some(rel) = pending.clone() {
+                if tunnel.can_update() {
+                    match apply_update(&tunnel, &rel) {
+                        Ok(()) => {
+                            crate::core::probe_log(&format!("updater: 已更新到 {}", rel.tag));
+                            pending = None;
+                        }
+                        Err(e) => {
+                            crate::core::probe_log(&format!("updater: 更新失败，稍后重试：{e}"));
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(TICK);
+        }
+    });
+}
+
+/// 下载、校验、冒烟检查后替换缓存里的 cloudflared。调用方已确认处于空闲状态。
+fn apply_update(tunnel: &Arc<Tunnel>, rel: &ReleaseInfo) -> Result<(), String> {
+    let want_sha = rel
+        .sha256
+        .clone()
+        .ok_or_else(|| "官方 release 没有 digest，跳过自动更新".to_string())?;
+    if !tunnel.can_update() {
+        return Err("隧道正在使用".into());
+    }
+    let dir = bin_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建目录失败：{e}"))?;
+    let target = dir.join("cloudflared.exe");
+    if target.is_file() && sha256_file(&target).as_deref() == Some(want_sha.as_str()) {
+        return Ok(());
+    }
+
+    let mut failures: Vec<String> = Vec::new();
+    for (label, url) in download_sources() {
+        if !tunnel.can_update() {
+            return Err("隧道开始运行，稍后再试".into());
+        }
+        let part = dir.join("cloudflared-update.part");
+        let _ = std::fs::remove_file(&part);
+        match download_one(&tunnel.app, tunnel, label, &url, &part, true) {
+            Ok((_bytes, written)) => {
+                if let Err(e) = check_binary(&written, Some(&want_sha)) {
+                    let _ = std::fs::remove_file(&written);
+                    failures.push(format!("{label}：{e}"));
+                    continue;
+                }
+                let got = binary_version(&written);
+                if got.as_deref().and_then(parse_version) != parse_version(&rel.tag) {
+                    let _ = std::fs::remove_file(&written);
+                    failures.push(format!(
+                        "{label}：版本号不符（期望 {}，实际 {:?}）",
+                        rel.tag, got
+                    ));
+                    continue;
+                }
+                if !tunnel.can_update() {
+                    let _ = std::fs::remove_file(&written);
+                    return Err("隧道开始运行，稍后再试".into());
+                }
+                install_binary(&written, &target)?;
+                return Ok(());
+            }
+            Err(e) => failures.push(format!("{label}：{e}")),
+        }
+    }
+    Err(failures.join("；"))
 }
 
 /// 下载源：**先走 GitHub 加速代理，最后才直连**。
@@ -921,16 +1132,23 @@ fn probe_public_entry(base: &str) -> ProbeResult {
         None => ProbeResult::Unreachable,
     }
 }
-/// 进程内缓存一份官方哈希：同一次启动里多处校验都复用它，避免反复请求 API。
+/// 进程内缓存一份官方哈希（10 分钟）：同一次启动里多处校验都复用它，
+/// 又不会因为长时间运行后官方发新版本而拿旧哈希去否定刚更新好的缓存。
 /// 只缓存成功结果——取不到（离线）时下次还能再试。
 fn expected_sha256_cached() -> Option<String> {
-    use std::sync::OnceLock;
-    static CACHE: OnceLock<String> = OnceLock::new();
-    if let Some(v) = CACHE.get() {
-        return Some(v.clone());
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<(Instant, String)>> = Mutex::new(None);
+    if let Ok(g) = CACHE.lock() {
+        if let Some((at, v)) = g.as_ref() {
+            if at.elapsed() < Duration::from_secs(600) {
+                return Some(v.clone());
+            }
+        }
     }
     let v = expected_sha256()?;
-    let _ = CACHE.set(v.clone());
+    if let Ok(mut g) = CACHE.lock() {
+        *g = Some((Instant::now(), v.clone()));
+    }
     Some(v)
 }
 
@@ -963,11 +1181,27 @@ fn check_binary(path: &Path, expected: Option<&str>) -> Result<Trust, String> {
     }
 }
 
-/// 从 GitHub API 取官方发布的 SHA-256（`digest` 字段，形如 `sha256:xxxx`）。
+/// 官方最新发布的关键信息（用于下载校验与后台自动更新）。
+#[derive(Clone, Debug)]
+struct ReleaseInfo {
+    tag: String,
+    sha256: Option<String>,
+}
+
+fn release_asset_sha(asset: &serde_json::Value) -> Option<String> {
+    asset
+        .get("digest")
+        .and_then(|v| v.as_str())
+        .and_then(|d| d.strip_prefix("sha256:"))
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| h.len() == 64)
+}
+
+/// 从 GitHub API 取最新 release 的信息。
 ///
 /// 取不到（离线、被拦、限流）时返回 None——调用方会降级为"只做大小/MZ 校验"，
 /// 并在界面上如实说明，而不是假装校验过。
-fn expected_sha256() -> Option<String> {
+fn fetch_latest_release() -> Option<ReleaseInfo> {
     let out = Command::new("curl.exe")
         .args([
             "-sS",
@@ -988,19 +1222,19 @@ fn expected_sha256() -> Option<String> {
         return None;
     }
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-    let digest = json
+    let tag = json.get("tag_name")?.as_str()?.to_string();
+    let asset = json
         .get("assets")?
         .as_array()?
         .iter()
-        .find(|a| a.get("name").and_then(|v| v.as_str()) == Some(ASSET_NAME))?
-        .get("digest")?
-        .as_str()?;
-    let hex = digest.strip_prefix("sha256:")?.trim().to_ascii_lowercase();
-    if hex.len() == 64 {
-        Some(hex)
-    } else {
-        None
-    }
+        .find(|a| a.get("name").and_then(|v| v.as_str()) == Some(ASSET_NAME))?;
+    let sha256 = release_asset_sha(asset);
+    Some(ReleaseInfo { tag, sha256 })
+}
+
+/// 从 GitHub API 取官方发布的 SHA-256（`digest` 字段，形如 `sha256:xxxx`）。
+fn expected_sha256() -> Option<String> {
+    fetch_latest_release()?.sha256
 }
 
 /// 流式计算文件 SHA-256（55MB 不整块读进内存）。
@@ -1027,6 +1261,7 @@ fn download_one(
     label: &str,
     url: &str,
     part: &Path,
+    quiet: bool,
 ) -> Result<(u64, PathBuf), String> {
     // 用"进程内唯一"的临时名，避免上一次残留的（可能还活着的）curl 把同一个文件写花。
     // 真正的安装动作在 install_binary 里做，文件名不影响最终结果。
@@ -1142,7 +1377,9 @@ fn download_one(
                     human_size(speed as u64)
                 )
             };
-            t.set(app, "downloading", None, &msg);
+            if !quiet {
+                t.set(app, "downloading", None, &msg);
+            }
         }
 
         std::thread::sleep(Duration::from_millis(200));
@@ -1267,12 +1504,23 @@ fn ensure_binary(
 
     let dir = bin_dir();
     let path = dir.join("cloudflared.exe");
+    let baseline_sha = baseline_sha256();
 
     // 2) 缓存。**必须校验**：以前只看文件在不在，于是半截文件/被改写的内容会被
     //    一直当成好 exe 用下去，重试多少次都失败，且错误信息毫无线索。
     crate::core::probe_log(&format!("ensure_binary: 缓存存在={}", path.is_file()));
     if path.is_file() {
-        match check_binary(&path, expected_ref) {
+        let cache_check = match check_binary(&path, expected_ref) {
+            Ok(t) => Ok(t),
+            Err(first_err) => match baseline_sha.as_deref() {
+                Some(base) if Some(base) != expected_ref => match check_binary(&path, Some(base)) {
+                    Ok(t) => Ok(t),
+                    Err(_) => Err(first_err),
+                },
+                _ => Err(first_err),
+            },
+        };
+        match cache_check {
             Ok(trust) => {
                 crate::core::probe_log(&format!(
                     "ensure_binary: 缓存有效（{trust:?}），直接用 {}",
@@ -1298,6 +1546,35 @@ fn ensure_binary(
                     None,
                     &format!("已缓存的 cloudflared 不可用（{e}），将重新下载…"),
                 );
+            }
+        }
+    }
+
+    // 2.1) 随包内置的基线：缓存不可用（或不是最新）时退回它，不再依赖首次下载。
+    if let Some(bin) = bundled_binary() {
+        let check = match baseline_sha.as_deref() {
+            Some(bs) => check_binary(&bin, Some(bs)),
+            None => validate_exe(&bin).map(|_| Trust::Unverified),
+        };
+        match check {
+            Ok(trust) => {
+                crate::core::probe_log(&format!(
+                    "ensure_binary: 使用内置 cloudflared {}（{trust:?}）",
+                    bin.display()
+                ));
+                t.set(
+                    app,
+                    "starting",
+                    None,
+                    "正在使用内置的 cloudflared 建立隧道…",
+                );
+                return Ok(bin);
+            }
+            Err(e) => {
+                crate::core::probe_log(&format!(
+                    "ensure_binary: 内置 cloudflared 校验失败（{e}）：{}",
+                    bin.display()
+                ));
             }
         }
     }
@@ -1377,7 +1654,7 @@ fn ensure_binary(
         );
 
         crate::core::probe_log(&format!("ensure_binary: 尝试源 {label}"));
-        match download_one(app, t, label, url, &part) {
+        match download_one(app, t, label, url, &part, false) {
             Ok((bytes, written)) => {
                 // 来源是第三方镜像，必须确认它和官方发布的是同一个文件
                 if expected.is_some() {
@@ -1453,5 +1730,22 @@ mod sha_tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn parses_calver_versions() {
+        assert_eq!(parse_version("2026.12.0"), Some((2026, 12, 0)));
+        assert_eq!(parse_version("v2026.11.2"), Some((2026, 11, 2)));
+        assert_eq!(parse_version("2026.12"), None);
+        assert_eq!(parse_version("garbage"), None);
+        assert!(parse_version("2026.12.0") > parse_version("2026.11.9"));
+    }
+
+    #[test]
+    fn bundled_baseline_metadata_is_readable() {
+        let sha = baseline_sha256().expect("baseline sha256");
+        assert_eq!(sha.len(), 64);
+        let ver = baseline_version().expect("baseline version");
+        assert!(parse_version(&ver).is_some());
     }
 }

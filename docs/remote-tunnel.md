@@ -21,7 +21,9 @@ https://xxx.trycloudflare.com/j/<房间号>
 
 点「开启」后：
 
-1. 检查 `%LOCALAPPDATA%\localdanmu\cloudflared.exe`，没有就用 `curl.exe` 从 GitHub 下载一次（约 53MB，之后缓存）
+1. 找 cloudflared：先用手动指定的路径 → 再看 `%LOCALAPPDATA%\localdanmu\cloudflared.exe` 缓存
+   （校验通过的才用）→ 再用程序目录里随包内置的 `cloudflared.exe`（基线，带 SHA-256 校验）
+   → 都没有才用 `curl.exe` 从 GitHub 下载
 2. 起子进程：`cloudflared tunnel --url http://127.0.0.1:<本地端口> --no-autoupdate`
 3. 从它的 stderr 里抓 `https://*.trycloudflare.com`
 4. 拼成 `https://<隧道>/j/<房间号>`，生成二维码推到面板
@@ -208,6 +210,23 @@ cloudflared 会从三个第三方 GitHub 加速镜像依次下载（ghfast / gh-
 
 > 这一条堵的是"镜像被投毒或返回了别的东西"：即使是第三方镜像，内容也必须和官方发布完全一致。
 
+### 内置基线与空闲自动更新
+
+安装包和绿色版都自带一份 `cloudflared.exe`（源码仓库里只提交
+`resources/cloudflared-baseline.json`：版本号 + 官方 SHA-256；二进制本身在 `.gitignore` 里，
+由 `scripts/fetch-cloudflared.ps1` 在打包前下载并校验）。运行时：
+
+1. 优先使用缓存（`%LOCALAPPDATA%\localdanmu\cloudflared.exe`），缓存必须与官方哈希或内置基线一致
+2. 缓存不可用时退回内置基线，同样校验哈希
+3. 后台每 6 小时查一次 GitHub latest；发现比内置基线新时，**空闲状态**下下载到缓存并校验：
+   SHA-256 必须等于官方 `digest`，且新文件跑 `--version` 必须报告目标版本
+4. 隧道运行中（`status` 不是 idle/error，或有子进程）绝不替换；等下次空闲再装
+5. 下载/校验/冒烟任一步失败都保留旧文件，不覆盖
+
+“空闲”指没有 cloudflared 子进程、也没有在启动或自动重连。快速隧道一重启就会换地址，
+所以更新只能在没人用隧道时做，下一次开启才会用上新版本。应用内自带更新器，
+cloudflared 的 `--no-autoupdate` 继续保留（它的自带更新会在运行中重启进程，导致整场二维码失效）。
+
 ## 限流与生命周期
 
 **限流按真实客户端 IP**：隧道会让所有连接看起来都来自 `127.0.0.1`，所以服务端在回环连接上
@@ -256,13 +275,15 @@ cloudflared 会从三个第三方 GitHub 加速镜像依次下载（ghfast / gh-
 | 随机域名 | 每次开启都变，房间结束即失效；对"每场一个二维码"的用法没问题 |
 | 依赖 Cloudflare | 官方把 Quick Tunnel 定位为测试用途，无 SLA、有限速 |
 | 需要公网 | 讲师机自己也得能上网；如果场地出口也烂，隧道救不了 |
-| 体积 | cloudflared 53MB 是**按需下载**，不打包进安装包（否则 1.8MB 的安装包会变成 50MB+） |
+| 体积 | cloudflared 约 53MB **已内置**；安装包约 15MB、绿色包约 20MB（含 cloudflared） |
 | 防火墙 | 不涉及——隧道是出站连接，不需要开端口 |
 
-## 为什么不做进安装包
+## 为什么现在改成内置
 
-整个应用重写成 Tauri 后安装包只有 1.8MB。把 cloudflared 内置进去等于把体积优势还回去。
-所以选择"首次使用时下载"，代价是第一次开启要等 10～30 秒（取决于网络）。
+现场反馈：基层老师不理解“cloudflared 下载安装”，首次失败率高；但远程模式在真实培训中
+约占 20% 的学员（50 人里约 10 个）。用一点安装包体积换取“装上就能用、无需解释”，
+比让老师第一次开远程时等 10～30 秒下载更划算。体积代价由内置基线 + 空闲自动更新消化：
+官方发版频繁（平均 5～6 天一个），不要求应用跟着发版，运行时自己追新。
 
 ## 试用方法
 

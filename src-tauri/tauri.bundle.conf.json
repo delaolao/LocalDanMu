@@ -1,0 +1,8 @@
+{
+  "bundle": {
+    "resources": {
+      "resources/cloudflared.exe": "cloudflared.exe",
+      "resources/cloudflared-LICENSE.txt": "cloudflared-LICENSE.txt"
+    }
+  }
+}

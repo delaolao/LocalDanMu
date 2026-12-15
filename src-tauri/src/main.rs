@@ -37,7 +37,7 @@ use tauri::{AppHandle, Emitter, Manager, RunEvent};
 
 use core::{install_app_handle, AppCore};
 use settings::Store;
-use tunnel::Tunnel;
+use tunnel::{spawn_updater, Tunnel};
 use windows::{CONTROL, OVERLAY};
 
 fn core_of(app: &AppHandle) -> Arc<AppCore> {
@@ -115,7 +115,8 @@ fn main() {
             let tunnel = Tunnel::new(remote_key.clone(), handle.clone());
             let core = AppCore::new(store, remote_key, Arc::clone(&tunnel));
             app.manage(Arc::clone(&core));
-            app.manage(tunnel);
+            app.manage(Arc::clone(&tunnel));
+            spawn_updater(Arc::clone(&tunnel));
 
             // 窗口先出来，讲师有东西可看
             windows::create_control(&handle)?;
