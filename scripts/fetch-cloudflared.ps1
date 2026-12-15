@@ -93,11 +93,15 @@ function Get-PinnedBinary([string]$Tag, [string]$Sha256) {
     @{ label = 'moeyy'; url = "https://github.moeyy.xyz/$url" }
   )
   $part = Join-Path $resDir 'cloudflared.part'
+  # `& $path` refuses non-.exe extensions ("Cannot run a document in the
+  # middle of a pipeline"), so run the smoke check on a temporary .exe name.
+  $probe = Join-Path $resDir 'cloudflared.pending.exe'
   $ok = $false
   foreach ($s in $sources) {
     try {
       Write-Host "downloading $($s.label): $($s.url)"
       Remove-Item $part -Force -ErrorAction SilentlyContinue
+      Remove-Item $probe -Force -ErrorAction SilentlyContinue
       Invoke-Download -Url $s.url -OutFile $part
       $got = Get-Sha256 $part
       if ($got -ne $Sha256) { throw "sha256 mismatch (got $got)" }
@@ -108,17 +112,20 @@ function Get-PinnedBinary([string]$Tag, [string]$Sha256) {
         $b1 = $fs.ReadByte(); $b2 = $fs.ReadByte()
         if ($b1 -ne 0x4D -or $b2 -ne 0x5A) { throw 'not a PE file (no MZ header)' }
       } finally { $fs.Dispose() }
-      Assert-Version $part $Tag
-      Move-Item -Force $part $exe
+      Move-Item -Force $part $probe
+      Assert-Version $probe $Tag
+      Move-Item -Force $probe $exe
       Write-Host "verified $Tag ($got)"
       $ok = $true
       break
     } catch {
       Write-Host "  failed: $($_.Exception.Message)" -ForegroundColor Yellow
+      Remove-Item $probe -Force -ErrorAction SilentlyContinue
     }
   }
   if (-not $ok) {
     Remove-Item $part -Force -ErrorAction SilentlyContinue
+    Remove-Item $probe -Force -ErrorAction SilentlyContinue
     throw "all download sources failed; no baseline written"
   }
 }
