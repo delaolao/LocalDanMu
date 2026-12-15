@@ -63,8 +63,6 @@ pub struct StartArgs {
     pub tunnel_token: String,
     /// 固定域名（例如 dm.example.com）
     pub host: String,
-    /// 用户手动指定的 cloudflared.exe 路径（空 = 自动下载/用缓存）
-    pub cloudflared_path: Option<String>,
 }
 
 pub struct Tunnel {
@@ -243,7 +241,7 @@ impl Tunnel {
     }
 
     fn run(self: &Arc<Self>, app: &AppHandle, args: StartArgs) -> Result<(), String> {
-        let bin = ensure_binary(app, self, args.cloudflared_path.as_deref())?;
+        let bin = ensure_binary(app, self)?;
         // 下载可能耗时几分钟，这期间讲师完全可能已经点了「结束培训」。
         // 结束培训会 stop()（把 stopped 置真），这里必须尊重它，不能接着拉起隧道。
         if self.stopped.load(Ordering::SeqCst) {
@@ -1461,17 +1459,10 @@ fn find_nearby_cloudflared(expected: Option<&str>) -> Option<(PathBuf, Trust)> {
     }
     None
 }
-/// 找到 cloudflared：优先用户手动指定的 → 缓存 → 依次尝试各下载源。
-fn ensure_binary(
-    app: &AppHandle,
-    t: &Tunnel,
-    override_path: Option<&str>,
-) -> Result<PathBuf, String> {
-    // 1) 手动指定的路径。这是"自动下载怎么都不行"时的逃生口——
-    //    浏览器能下载、程序不能，几乎都是代理/证书环境的差异。
+/// 找到 cloudflared：缓存 → 内置基线 → 本机现成文件 → 依次尝试各下载源。
+fn ensure_binary(app: &AppHandle, t: &Tunnel) -> Result<PathBuf, String> {
     crate::core::probe_log(&format!(
-        "ensure_binary: 入口 override={:?} 目标={}",
-        override_path,
+        "ensure_binary: 目标={}",
         bin_dir().join("cloudflared.exe").display()
     ));
     let expected = expected_sha256_cached();
@@ -1480,27 +1471,6 @@ fn ensure_binary(
         None => crate::core::probe_log("ensure_binary: 取不到官方 SHA-256，仅做大小/MZ 校验"),
     }
     let expected_ref = expected.as_deref();
-
-    if let Some(raw) = override_path.map(str::trim).filter(|s| !s.is_empty()) {
-        let p = PathBuf::from(raw);
-        // 手动指定是"自动下载怎么都不行"时的逃生口，用户自己选的版本可能就是别的版本，
-        // 所以这里只做大小/MZ 底线校验，界面明确提示"未经官方哈希校验"。
-        return match validate_exe(&p) {
-            Ok(_) => {
-                t.set(
-                    app,
-                    "starting",
-                    None,
-                    "使用手动指定的 cloudflared（未经官方哈希校验）",
-                );
-                Ok(p)
-            }
-            Err(e) => Err(format!(
-                "设置里指定的 cloudflared 不可用（{e}）：{}\n请重新指定，或清空这项设置改回自动下载。",
-                p.display()
-            )),
-        };
-    }
 
     let dir = bin_dir();
     let path = dir.join("cloudflared.exe");
@@ -1686,8 +1656,7 @@ fn ensure_binary(
     let _ = std::fs::remove_file(&part);
     Err(format!(
         "下载 cloudflared 失败，{} 个源都试过了：\n{}\n\n\
-         办法一：点面板上的「手动指定 cloudflared」选中你自己下载的 exe。\n\
-         办法二：手动下载后放到这个路径（文件名必须是 cloudflared.exe）：\n{}\n\
+         手动下载后放到这个路径（文件名必须是 cloudflared.exe）：\n{}\n\
          下载地址：{ASSET_URL}",
         failures.len(),
         failures

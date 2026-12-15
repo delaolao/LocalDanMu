@@ -1,4 +1,4 @@
-﻿# 培训弹幕 · 实现文档（Tauri 版 v0.3.5）
+# 培训弹幕 · 实现文档（Tauri 版 v0.3.5）
 
 > 覆盖范围：局域网模式 + **远程模式**（Cloudflare 隧道 + 端到端加密）。
 > 远程模式的完整使用说明见 `docs/remote-tunnel.md`；本文讲**实现**与**为什么这么写**。
@@ -364,11 +364,10 @@ Tauri 版里**只保留轮询这条**，它从"兜底"变成了"主路径"：
 - 获取顺序（`tunnel.rs::ensure_binary`）：
 
 ```
-① 设置里的 cloudflaredPath（用户手动指定的）
-② `%LOCALAPPDATA%\localdanmu\cloudflared.exe` 缓存（与官方哈希或内置基线一致才用）
-③ 随包内置的 cloudflared.exe（与 baseline json 的 SHA-256 一致才用）
-④ 「下载 / 桌面 / exe 同级目录」里现成的 cloudflared*.exe（校验通过就复制进来，不搬走原文件）
-⑤ 依次尝试 4 个下载源：ghfast.top → gh-proxy.com → moeyy → GitHub 直连
+① `%LOCALAPPDATA%\localdanmu\cloudflared.exe` 缓存（与官方哈希或内置基线一致才用）
+② 随包内置的 cloudflared.exe（与 baseline json 的 SHA-256 一致才用）
+③ 「下载 / 桌面 / exe 同级目录」里现成的 cloudflared*.exe（校验通过就复制进来，不搬走原文件）
+④ 依次尝试 4 个下载源：ghfast.top → gh-proxy.com → moeyy → GitHub 直连
 ```
 
 空闲自动更新（`tunnel.rs::spawn_updater`）：启动 45 秒后开始，每 6 小时查一次 GitHub
@@ -458,7 +457,6 @@ stop  → kill 子进程 + 清密钥 + 关 Job Object
 | `app_hide_panel` / `app_minimize` / `app_quit` / `join_close` | 窗口控制 |
 | `dm_hover` / `dm_modal` / `dm_ready` | 接管鼠标 / 大图模式 / 渲染就绪 |
 | `tunnel_start` / `tunnel_stop` / `tunnel_state` / `tunnel_set_auto` | 远程模式开关、查询、自动续连 |
-| `app_pick_cloudflared` | 手动指定 cloudflared.exe（自动下载失败时的逃生口，选完先校验再存） |
 
 **事件（Rust → 渲染层）**：`state`、`dm:item`、`dm:item-full`、`dm:cmd`、`dm:like`、
 `dm:cursor`、`dm:click`。
@@ -490,7 +488,6 @@ stop  → kill 子进程 + 清密钥 + 关 Job Object
 | `customWords` | string ≤6000 | '' | 自定义词表 |
 | `tunnelToken` | string ≤4096 | '' | 固定隧道令牌；留空则用临时隧道 |
 | `tunnelHost` | string ≤128 | '' | 固定域名（如 dm.example.com） |
-| `cloudflaredPath` | string ≤260 | '' | 手动指定的 cloudflared.exe；空 = 自动获取 |
 
 ---
 

@@ -102,7 +102,6 @@ fn main() {
             tunnel_stop,
             tunnel_state,
             tunnel_set_auto,
-            app_pick_cloudflared,
         ])
         .setup(|app| {
             let handle = app.handle().clone();
@@ -172,8 +171,6 @@ fn main() {
                             room: session.token.clone(),
                             tunnel_token: cfg.tunnel_token.clone(),
                             host: cfg.tunnel_host.clone(),
-                            cloudflared_path: Some(cfg.cloudflared_path.clone())
-                                .filter(|s| !s.trim().is_empty()),
                         });
                     }
                 }
@@ -1145,7 +1142,6 @@ fn tunnel_start(app: AppHandle) -> Value {
         room: session.token.clone(),
         tunnel_token: cfg.tunnel_token.clone(),
         host: cfg.tunnel_host.clone(),
-        cloudflared_path: Some(cfg.cloudflared_path.clone()).filter(|s| !s.trim().is_empty()),
     });
     t.snapshot()
 }
@@ -1168,46 +1164,4 @@ fn tunnel_set_auto(app: AppHandle, on: bool) -> Value {
 #[tauri::command]
 fn tunnel_state(app: AppHandle) -> Value {
     app.state::<std::sync::Arc<Tunnel>>().inner().snapshot()
-}
-
-/// 手动指定 cloudflared.exe —— 自动下载怎么都失败时的逃生口。
-///
-/// 现实中"浏览器能下、程序不能"几乎都是代理/证书环境的差异，所以必须给用户
-/// 一条自己选文件的路，而不是让他去猜某个 `%LOCALAPPDATA%` 子目录该怎么放文件。
-#[tauri::command]
-async fn app_pick_cloudflared(app: AppHandle) -> Value {
-    use tauri_plugin_dialog::DialogExt;
-
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    app.dialog()
-        .file()
-        .set_title("选择 cloudflared.exe（浏览器下载的那个文件也行，不必改名）")
-        .add_filter("可执行文件", &["exe"])
-        .add_filter("全部文件", &["*"])
-        .pick_file(move |p| {
-            let _ = tx.send(p);
-        });
-
-    let Some(Some(picked)) = rx.await.ok() else {
-        return json!({ "ok": false, "canceled": true });
-    };
-    let Ok(path) = picked.into_path() else {
-        return json!({ "ok": false, "error": "路径无效" });
-    };
-
-    // 先校验再保存：选错了当场告诉用户，而不是等到开隧道时才炸
-    match tunnel::validate_exe(&path) {
-        Ok(bytes) => {
-            let core = core_of(&app);
-            core.settings
-                .set(&json!({ "cloudflaredPath": path.to_string_lossy() }));
-            core.push_state();
-            json!({
-                "ok": true,
-                "path": path.display().to_string(),
-                "mb": (bytes as f64 / 1_048_576.0 * 10.0).round() / 10.0,
-            })
-        }
-        Err(e) => json!({ "ok": false, "error": e }),
-    }
 }

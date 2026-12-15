@@ -1,4 +1,4 @@
-﻿# Build Windows artifacts: NSIS installer + single-exe green build.
+# Build Windows artifacts: NSIS installer + single-exe green build.
 #
 # Usage:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-win.ps1
@@ -55,8 +55,20 @@ try {
             & cargo build --release
             if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
         } else {
-            & cargo tauri build --bundles nsis --config tauri.bundle.conf.json
-            if ($LASTEXITCODE -ne 0) { throw "cargo tauri build failed ($LASTEXITCODE)" }
+            $hasCargoTauri = $false
+            try {
+                $null = & cargo tauri --version 2>&1
+                $hasCargoTauri = ($LASTEXITCODE -eq 0)
+            } catch { }
+            if ($hasCargoTauri) {
+                & cargo tauri build --bundles nsis --config tauri.bundle.conf.json
+                $tauriExit = $LASTEXITCODE
+            } else {
+                Write-Host 'cargo tauri not installed; falling back to npx @tauri-apps/cli@2'
+                & npx --yes @tauri-apps/cli@2 build --bundles nsis --config tauri.bundle.conf.json
+                $tauriExit = $LASTEXITCODE
+            }
+            if ($tauriExit -ne 0) { throw "tauri build failed ($tauriExit)" }
         }
     } finally {
         Pop-Location

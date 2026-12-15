@@ -1,4 +1,4 @@
-﻿# 远程模式：Cloudflare Tunnel
+# 远程模式：Cloudflare Tunnel
 
 > 状态：**正式功能（v0.3.0 起）**，默认关闭，讲师按需开启。
 > 解决的问题：场地 WiFi 不可用（挤爆 / 隔离 / 没有）时，学员用手机流量也能进入。
@@ -21,7 +21,7 @@ https://xxx.trycloudflare.com/j/<房间号>
 
 点「开启」后：
 
-1. 找 cloudflared：先用手动指定的路径 → 再看 `%LOCALAPPDATA%\localdanmu\cloudflared.exe` 缓存
+1. 找 cloudflared：看 `%LOCALAPPDATA%\localdanmu\cloudflared.exe` 缓存
    （校验通过的才用）→ 再用程序目录里随包内置的 `cloudflared.exe`（基线，带 SHA-256 校验）
    → 都没有才用 `curl.exe` 从 GitHub 下载
 2. 起子进程：`cloudflared tunnel --url http://127.0.0.1:<本地端口> --no-autoupdate`

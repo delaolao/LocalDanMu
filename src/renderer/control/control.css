@@ -788,12 +788,6 @@ input[type="range"] {
 .remote-note.ok { color: var(--accent); }
 .remote-note.err { color: var(--danger); }
 
-.remote-actions {
-  margin: 6px 0 0;
-  display: flex;
-  gap: 8px;
-}
-
 .linkbtn {
   border: 0;
   background: none;
