@@ -229,10 +229,14 @@
 
     setControl('tunnelHostInput', cfg.tunnelHost || '');
     const noFixed = !(cfg.tunnelToken || '').trim();
+    const fixedIncomplete = !noFixed && !(cfg.tunnelHost || '').trim();
     const remoteNote = $('remoteNote');
     if (remoteNote && noFixed && lastTunnel.status === 'idle') {
       remoteNote.textContent =
-        '当前未配置固定域名：临时隧道仅作应急，地址每次都会变，国内网络下可能不稳定。建议在「设置与网络 → 固定隧道」里配好域名与令牌。';
+        '未配置固定隧道：只能用临时隧道应急——地址每次都会变，国内网络下可能不稳定。建议先在「设置与网络 → 固定隧道」填好域名和令牌。';
+    } else if (remoteNote && fixedIncomplete && lastTunnel.status === 'idle') {
+      remoteNote.textContent =
+        '固定隧道还缺少公网域名：请在「设置与网络 → 固定隧道」补齐域名（如 dm.example.com）。';
     }
     setControl('tunnelTokenInput', cfg.tunnelToken || '');
     setControl('wordsInput', cfg.customWords || '');
@@ -332,7 +336,14 @@
     const busy = t.status === 'starting' || t.status === 'downloading';
 
     if (btn) {
-      btn.textContent = running || busy ? '关闭' : t.status === 'error' ? '重试' : '开启';
+      const noFixedCfg = !(state && state.config && String(state.config.tunnelToken || '').trim());
+      if (running || busy) {
+        btn.textContent = '关闭';
+      } else if (t.status === 'error') {
+        btn.textContent = noFixedCfg ? '应急重试' : '重试';
+      } else {
+        btn.textContent = noFixedCfg ? '应急开启' : '开启';
+      }
       btn.disabled = Boolean(busy);
     }
     if (note) {
@@ -358,7 +369,14 @@
     if (u) u.textContent = running ? t.url : '';
 
     const title = $('remoteTitle');
-    if (title) title.textContent = running && t.fixed ? '远程模式 · 固定域名' : '远程模式';
+    if (title) {
+      title.textContent =
+        running && t.fixed
+          ? '远程模式 · 固定域名'
+          : running
+            ? '远程模式 · 临时隧道（应急）'
+            : '远程模式';
+    }
 
     const auto = $('autoReconnect');
     if (auto && document.activeElement !== auto) auto.checked = Boolean(t.auto);
@@ -381,8 +399,31 @@
 
   $('remoteBtn').addEventListener('click', () => {
     const active = ['running', 'starting', 'downloading'].indexOf(lastTunnel.status) >= 0;
-    const p = active ? api.tunnelStop() : api.tunnelStart();
-    p.then(paintTunnel).catch(() => toast('远程模式切换失败'));
+    if (active) {
+      api.tunnelStop().then(paintTunnel).catch(() => toast('远程模式切换失败'));
+      return;
+    }
+    const cfg = (state && state.config) || {};
+    const hasFixed = Boolean(String(cfg.tunnelToken || '').trim());
+    if (!hasFixed) {
+      const ok = window.confirm(
+        '当前未配置固定隧道（固定域名）。\n\n' +
+          '临时隧道（随机地址）每次开启都会变，国内网络下可能不稳定，仅建议应急使用。\n\n' +
+          '更稳妥：点「取消」，到「设置与网络 → 固定隧道」填好域名和令牌后再开启。\n\n' +
+          '仍要使用临时隧道应急开启吗？'
+      );
+      if (!ok) {
+        const details = $('settings');
+        if (details) details.open = true;
+        const input = $('tunnelTokenInput') || $('tunnelHostInput');
+        if (input) {
+          input.focus();
+          if (input.scrollIntoView) input.scrollIntoView({ block: 'center' });
+        }
+        return;
+      }
+    }
+    api.tunnelStart().then(paintTunnel).catch(() => toast('远程模式切换失败'));
   });
 
   $('modeScroll').addEventListener('click', () => guard(api.setMode('scroll')));

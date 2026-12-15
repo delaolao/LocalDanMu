@@ -224,7 +224,7 @@ impl Tunnel {
             if fixed {
                 "正在连接固定隧道…"
             } else {
-                "正在准备隧道…"
+                "正在准备临时隧道（应急，地址每次都会变）…"
             },
         );
 
@@ -260,7 +260,7 @@ impl Tunnel {
             if fixed {
                 "正在连接固定隧道…"
             } else {
-                "正在建立隧道…"
+                "正在建立临时隧道（应急）…"
             },
         );
 
@@ -436,7 +436,11 @@ impl Tunnel {
                                             &app_p,
                                             "running",
                                             Some(join.clone()),
-                                            "隧道已就绪（本机无法自测，已按连接器状态放行）",
+                                            if fixed {
+                                                "固定隧道已就绪（本机无法自测，已按连接器状态放行）"
+                                            } else {
+                                                "临时隧道已就绪（应急用；本机无法自测，已按连接器状态放行）"
+                                            },
                                         );
                                         me_p.spawn_watchdog(base.clone());
                                         return;
